@@ -74,7 +74,7 @@ def main() -> None:
                     help="Resume from the latest checkpoint in --output-dir (sessions 2+)")
     args = ap.parse_args()
 
-    ds = load_dataset(DATASET_REPO, split="train")
+    ds = load_dataset(DATASET_REPO, data_files="sft_75k.jsonl", split="train")
     if args.limit:
         ds = ds.select(range(min(args.limit, len(ds))))
     ds = ds.map(to_prompt_completion, remove_columns=ds.column_names,
