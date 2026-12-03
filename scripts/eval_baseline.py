@@ -21,10 +21,16 @@ from full-precision eval, so we do NOT use the 4-bit training quantisation):
     4. Language-discipline probe: 60 fresh prompts, script-based language check
     5. Burmese chat spot-check: 20 fresh prompts, raw answers saved for review
 
-FLORES-200 source (no token / login needed): the official NLLB release
-tarball at dl.fbaipublicfiles.com (facebookresearch/flores200). Files used:
-devtest/eng_Latn.devtest and devtest/mya_Mymr.devtest (1,012 sentences each).
-Fallback: the HF dataset "facebook/flores" if the tarball download fails.
+FLORES-200 source (no token / login needed), tried in order:
+    1. Self-hosted plain-text copies in our own HF dataset repo
+       (MrA-AI/mra-reasoning-mm-en, eval/ folder) — reliable from Colab.
+    2. The official NLLB release tarball at dl.fbaipublicfiles.com
+       (facebookresearch/flores200): devtest/eng_Latn.devtest and
+       devtest/mya_Mymr.devtest (1,012 sentences each).
+    3. The HF dataset "facebook/flores" (gated — last resort only).
+FLORES-200 is CC BY-SA 4.0 (Meta) and is used EVALUATION-ONLY, never for
+training. Every eval step is failure-isolated: a step that raises records
+{"error": ...} in the results JSON and the remaining steps still run.
 
 Designed for a free Google Colab T4 (16 GB). Target total runtime < ~60 min:
 translation is batched, generation lengths are capped (HumanEval/GSM8K 512
@@ -54,6 +60,13 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 BASE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 FLORES_TARBALL_URL = "https://dl.fbaipublicfiles.com/flores200/dataset/flores200_dataset.tar.gz"
+# Self-hosted FLORES-200 devtest copies (our own public dataset repo, eval/
+# folder). Plain-text resolve URLs — no token, and reachable from Colab
+# (the NLLB tarball host 403s some Colab IPs and facebook/flores is gated).
+FLORES_SELF_HOSTED = {
+    "eng_Latn": "https://huggingface.co/datasets/MrA-AI/mra-reasoning-mm-en/resolve/main/eval/flores200_devtest_eng_Latn.txt",
+    "mya_Mymr": "https://huggingface.co/datasets/MrA-AI/mra-reasoning-mm-en/resolve/main/eval/flores200_devtest_mya_Mymr.txt",
+}
 
 # Published reference figures for Qwen2.5-1.5B-Instruct (Qwen2.5 tech report /
 # model card). Our harness numbers may differ slightly; the gates in plan
@@ -123,9 +136,31 @@ def generate_batch(model, tokenizer, prompts, max_new_tokens, batch_size=16):
 def load_flores_devtest(limit=0):
     """Return (english_sentences, burmese_sentences) for FLORES-200 devtest.
 
-    Primary source: official NLLB tarball (public, no token). Fallback: the
-    HF dataset "facebook/flores" (config "all", split "devtest").
+    Sources, tried in order (all public, no token); the returned data shape
+    is identical regardless of which source succeeds:
+      1. Self-hosted copies in our own HF dataset repo (eval/ folder) —
+         plain-text resolve URLs; the reliable route from Colab.
+      2. Official NLLB tarball at dl.fbaipublicfiles.com (its host 403s
+         some Colab IPs, which is why it is no longer primary).
+      3. HF dataset "facebook/flores" (config "all", split "devtest") —
+         gated, so only a last resort.
     """
+
+    def finish(en, my, source):
+        if not (en and my and len(en) == len(my)):
+            raise RuntimeError(f"FLORES load via {source}: files missing or length mismatch")
+        print(f"  FLORES source: {source} ({len(en)} sentence pairs)")
+        return (en[:limit] if limit else en), (my[:limit] if limit else my)
+
+    # 1) Self-hosted plain-text files (our own dataset repo, eval/ folder).
+    try:
+        en = urllib.request.urlopen(FLORES_SELF_HOSTED["eng_Latn"], timeout=300).read().decode("utf-8").splitlines()
+        my = urllib.request.urlopen(FLORES_SELF_HOSTED["mya_Mymr"], timeout=300).read().decode("utf-8").splitlines()
+        return finish(en, my, "self-hosted HF repo eval/ files (MrA-AI/mra-reasoning-mm-en)")
+    except Exception as exc:
+        print(f"  self-hosted route failed ({exc}); trying the official NLLB tarball")
+
+    # 2) Official NLLB tarball.
     try:
         print(f"  downloading FLORES-200 tarball: {FLORES_TARBALL_URL}")
         blob = urllib.request.urlopen(FLORES_TARBALL_URL, timeout=300).read()
@@ -136,19 +171,17 @@ def load_flores_devtest(limit=0):
                     en = tar.extractfile(member).read().decode("utf-8").splitlines()
                 elif member.name.endswith("devtest/mya_Mymr.devtest"):
                     my = tar.extractfile(member).read().decode("utf-8").splitlines()
-        if en and my and len(en) == len(my):
-            print(f"  FLORES source: official NLLB tarball ({len(en)} sentence pairs)")
-            return (en[:limit] if limit else en), (my[:limit] if limit else my)
-        raise RuntimeError("devtest files not found / length mismatch in tarball")
-    except Exception as exc:  # fall back to the HF mirror
+        return finish(en, my, "official NLLB tarball")
+    except Exception as exc:
         print(f"  tarball route failed ({exc}); falling back to HF facebook/flores")
-        from datasets import load_dataset
 
-        ds = load_dataset("facebook/flores", "all", split="devtest", trust_remote_code=True)
-        en = [row["sentence_eng_Latn"] for row in ds]
-        my = [row["sentence_mya_Mymr"] for row in ds]
-        print(f"  FLORES source: HF facebook/flores ({len(en)} sentence pairs)")
-        return (en[:limit] if limit else en), (my[:limit] if limit else my)
+    # 3) HF dataset mirror (last resort; gated).
+    from datasets import load_dataset
+
+    ds = load_dataset("facebook/flores", "all", split="devtest", trust_remote_code=True)
+    en = [row["sentence_eng_Latn"] for row in ds]
+    my = [row["sentence_mya_Mymr"] for row in ds]
+    return finish(en, my, "HF facebook/flores")
 
 
 def eval_flores(model, tokenizer, limit=0):
@@ -469,6 +502,22 @@ def eval_burmese_chat(model, tokenizer):
 # Orchestration + summary
 # ---------------------------------------------------------------------------
 
+def _run_step(results, key, label, fn):
+    """Run one eval step with failure isolation.
+
+    On success the step's result dict lands in results[key]. On ANY exception
+    the step records {"error": ...} instead and the run CONTINUES with the
+    remaining steps — a partial baseline with a recorded failure beats an
+    aborted run that loses every other metric.
+    """
+    print(label)
+    try:
+        results[key] = fn()
+    except Exception as exc:
+        print(f"  !! step FAILED ({key}): {type(exc).__name__}: {exc}")
+        results[key] = {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def run_all(args):
     started = time.time()
     model, tokenizer = load_model(args.model)
@@ -481,20 +530,21 @@ def run_all(args):
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
 
     if "flores" not in skip:
-        print("[1/5] FLORES-200 devtest chrF++ ...")
-        results["flores"] = eval_flores(model, tokenizer, args.flores_limit)
+        _run_step(results, "flores", "[1/5] FLORES-200 devtest chrF++ ...",
+                  lambda: eval_flores(model, tokenizer, args.flores_limit))
     if "humaneval" not in skip:
-        print("[2/5] HumanEval pass@1 ...")
-        results["humaneval"] = eval_humaneval(model, tokenizer)
+        _run_step(results, "humaneval", "[2/5] HumanEval pass@1 ...",
+                  lambda: eval_humaneval(model, tokenizer))
     if "gsm8k" not in skip:
-        print("[3/5] GSM8K subset ...")
-        results["gsm8k"] = eval_gsm8k(model, tokenizer, args.gsm_n, args.seed)
+        _run_step(results, "gsm8k", "[3/5] GSM8K subset ...",
+                  lambda: eval_gsm8k(model, tokenizer, args.gsm_n, args.seed))
     if "probe" not in skip:
-        print("[4/5] Language-discipline probe ...")
-        results["language_probe"] = eval_language_probe(model, tokenizer)
+        _run_step(results, "language_probe", "[4/5] Language-discipline probe ...",
+                  lambda: eval_language_probe(model, tokenizer))
     if "chat" not in skip:
-        print("[5/5] Burmese chat spot-check (answers saved, no auto-score) ...")
-        results["burmese_chat_samples"] = eval_burmese_chat(model, tokenizer)
+        _run_step(results, "burmese_chat_samples",
+                  "[5/5] Burmese chat spot-check (answers saved, no auto-score) ...",
+                  lambda: eval_burmese_chat(model, tokenizer))
 
     results["runtime_seconds"] = round(time.time() - started, 1)
     with open(args.out, "w", encoding="utf-8") as fh:
@@ -525,24 +575,39 @@ def print_summary(r):
     h = r.get("humaneval", {})
     g = r.get("gsm8k", {})
     p = r.get("language_probe", {})
+
+    def fmt(section, value):
+        """Score cell for the table: FAILED if the step errored, 'skipped'
+        if it did not run, else the numeric score."""
+        if "error" in section:
+            return "FAILED"
+        if value is None:
+            return "skipped"
+        return f"{value:.2f}"
+
     rows = [
-        ("FLORES EN->MY chrF++", f.get("en_to_my_chrf++"), "—", GATES["flores_en_my_chrf++"]),
-        ("FLORES MY->EN chrF++", f.get("my_to_en_chrf++"), "—", GATES["flores_my_en_chrf++"]),
-        ("HumanEval pass@1", h.get("pass@1"), PUBLISHED["humaneval_pass@1"], GATES["humaneval_pass@1"]),
-        ("GSM8K acc (300-subset)", g.get("accuracy"), PUBLISHED["gsm8k_acc"], GATES["gsm8k_acc"]),
-        ("Language probe pass %", p.get("pass_rate"), "—", GATES["language_probe_pass_rate"]),
+        ("FLORES EN->MY chrF++", fmt(f, f.get("en_to_my_chrf++")), "—", GATES["flores_en_my_chrf++"]),
+        ("FLORES MY->EN chrF++", fmt(f, f.get("my_to_en_chrf++")), "—", GATES["flores_my_en_chrf++"]),
+        ("HumanEval pass@1", fmt(h, h.get("pass@1")), PUBLISHED["humaneval_pass@1"], GATES["humaneval_pass@1"]),
+        ("GSM8K acc (300-subset)", fmt(g, g.get("accuracy")), PUBLISHED["gsm8k_acc"], GATES["gsm8k_acc"]),
+        ("Language probe pass %", fmt(p, p.get("pass_rate")), "—", GATES["language_probe_pass_rate"]),
     ]
     print("\n================ BASELINE SUMMARY (base model, pre-SFT) ================")
     print(f"{'Metric':<26} {'Base score':>10} {'Published':>10}  Gate for the SFT model (§2.5)")
-    for name, score, pub, gate in rows:
-        s = "skipped" if score is None else f"{score:.2f}"
+    for name, s, pub, gate in rows:
         print(f"{name:<26} {s:>10} {str(pub):>10}  {gate}")
     print("=========================================================================")
-    if h:
+    for key, section in (("flores", f), ("humaneval", h), ("gsm8k", g), ("language_probe", p)):
+        if "error" in section:
+            print(f"FAILED step '{key}': {section['error']}")
+    chat = r.get("burmese_chat_samples")
+    if isinstance(chat, dict) and "error" in chat:
+        print(f"FAILED step 'burmese_chat_samples': {chat['error']}")
+    if h and "error" not in h:
         print(f"HumanEval harness: {h['harness']}  ({h['passed']}/{h['problems']} passed)")
-    if g:
+    if g and "error" not in g:
         print(f"GSM8K subset: {g['subset']} — published 73.2 is the FULL test set; compare with care.")
-    if f:
+    if f and "error" not in f:
         print(f"FLORES sentences per direction: {f['sentences']} (devtest full = 1,012)")
 
 
