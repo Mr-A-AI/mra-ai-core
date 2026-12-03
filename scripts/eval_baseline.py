@@ -32,6 +32,14 @@ FLORES-200 is CC BY-SA 4.0 (Meta) and is used EVALUATION-ONLY, never for
 training. Every eval step is failure-isolated: a step that raises records
 {"error": ...} in the results JSON and the remaining steps still run.
 
+HumanEval source (no token / login needed), tried in order:
+    1. Self-hosted copy of the official problems file in our own HF dataset
+       repo (eval/ folder) — the datasets library's openai_humaneval loader
+       builds an invalid HF URI in the Colab environment (HfUriError), so
+       the raw JSONL is fetched directly instead.
+    2. HF dataset "openai_humaneval" via load_dataset (fallback).
+HumanEval is MIT (OpenAI) and is used EVALUATION-ONLY, never for training.
+
 Designed for a free Google Colab T4 (16 GB). Target total runtime < ~60 min:
 translation is batched, generation lengths are capped (HumanEval/GSM8K 512
 tokens, probes 256, chat 384).
@@ -67,6 +75,11 @@ FLORES_SELF_HOSTED = {
     "eng_Latn": "https://huggingface.co/datasets/MrA-AI/mra-reasoning-mm-en/resolve/main/eval/flores200_devtest_eng_Latn.txt",
     "mya_Mymr": "https://huggingface.co/datasets/MrA-AI/mra-reasoning-mm-en/resolve/main/eval/flores200_devtest_mya_Mymr.txt",
 }
+# Self-hosted HumanEval problems file (same repo, eval/ folder) — the
+# datasets library's openai_humaneval loader raises HfUriError in the Colab
+# environment, so the raw JSONL is fetched directly. Plain resolve URL, no
+# token needed.
+HUMANEVAL_SELF_HOSTED = "https://huggingface.co/datasets/MrA-AI/mra-reasoning-mm-en/resolve/main/eval/humaneval_problems.jsonl"
 
 # Published reference figures for Qwen2.5-1.5B-Instruct (Qwen2.5 tech report /
 # model card). Our harness numbers may differ slightly; the gates in plan
@@ -248,11 +261,38 @@ def builtin_humaneval_check(prompt, completion, test, entry_point, timeout=10):
             return False
 
 
-def eval_humaneval(model, tokenizer):
+def load_humaneval_problems():
+    """Return the 164 HumanEval problems as a list of plain dicts.
+
+    Sources, tried in order (public, no token); the returned shape is
+    identical either way (dicts carrying task_id / prompt /
+    canonical_solution / test / entry_point — the fields the evaluator
+    below consumes):
+      1. Self-hosted copy in our own HF dataset repo (eval/ folder) — the
+         datasets library's openai_humaneval loader builds an invalid HF
+         URI in the Colab environment (HfUriError), so the raw JSONL is
+         fetched directly instead.
+      2. HF dataset "openai_humaneval" via load_dataset (fallback).
+    """
+    try:
+        raw = urllib.request.urlopen(HUMANEVAL_SELF_HOSTED, timeout=300).read().decode("utf-8")
+        problems = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        if len(problems) != 164:
+            raise RuntimeError(f"self-hosted HumanEval: expected 164 problems, got {len(problems)}")
+        print("  HumanEval source: self-hosted HF repo eval/ file (MrA-AI/mra-reasoning-mm-en)")
+        return problems
+    except Exception as exc:
+        print(f"  self-hosted HumanEval route failed ({exc}); falling back to load_dataset")
+
     from datasets import load_dataset
 
     ds = load_dataset("openai_humaneval", split="test")  # 164 problems, public
-    prompts = [row["prompt"] for row in ds]
+    return [dict(row) for row in ds]
+
+
+def eval_humaneval(model, tokenizer):
+    problems = load_humaneval_problems()
+    prompts = [row["prompt"] for row in problems]
     # Raw completion format (no chat template) — the standard HumanEval setup.
     raw = generate_batch(model, tokenizer, prompts, 512, batch_size=8)
     completions = [truncate_completion(o) for o in raw]
@@ -265,7 +305,7 @@ def eval_humaneval(model, tokenizer):
 
         samples = [
             {"task_id": row["task_id"], "completion": comp}
-            for row, comp in zip(ds, completions)
+            for row, comp in zip(problems, completions)
         ]
         with tempfile.TemporaryDirectory() as tmp:
             sample_file = os.path.join(tmp, "samples.jsonl")
@@ -275,7 +315,7 @@ def eval_humaneval(model, tokenizer):
             results = evaluate_functional_correctness(
                 sample_file=sample_file, k=[1], n_workers=4, timeout=10.0
             )
-        passed = int(round(results["pass@1"] * len(ds)))
+        passed = int(round(results["pass@1"] * len(problems)))
         harness = "official human_eval package (evaluate_functional_correctness, k=[1])"
     except Exception as exc:
         print(f"  official human_eval unavailable ({exc}); using builtin harness")
@@ -283,12 +323,12 @@ def eval_humaneval(model, tokenizer):
     if passed is None:
         passed = sum(
             builtin_humaneval_check(row["prompt"], comp, row["test"], row["entry_point"])
-            for row, comp in zip(ds, completions)
+            for row, comp in zip(problems, completions)
         )
     return {
-        "problems": len(ds),
+        "problems": len(problems),
         "passed": passed,
-        "pass@1": round(100.0 * passed / len(ds), 2),
+        "pass@1": round(100.0 * passed / len(problems), 2),
         "harness": harness,
     }
 
@@ -624,4 +664,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # In a Jupyter/Colab cell __name__ is "__main__" too, but the kernel's
+    # argv (-f <kernel.json>) makes argparse fail with SystemExit — and the
+    # notebook drives run_all() itself. Only run main() in a real script.
+    try:
+        _in_kernel = get_ipython() is not None
+    except NameError:
+        _in_kernel = False
+    if not _in_kernel:
+        main()
