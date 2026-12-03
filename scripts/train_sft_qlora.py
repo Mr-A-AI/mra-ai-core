@@ -17,6 +17,9 @@ gradient checkpointing on, paged AdamW, completion-only loss.
 Usage (Colab):
     !pip install -q trl peft bitsandbytes accelerate datasets transformers
     !python scripts/train_sft_qlora.py --output-dir <drive-outputs-folder>
+    # Later sessions (checkpoints are saved every --save-steps steps in the
+    # same output dir; this resumes from the latest one):
+    !python scripts/train_sft_qlora.py --output-dir <drive-outputs-folder> --resume
 The HF write token (--hf-token) is optional: it is only used to push the
 finished adapter to MrA-AI/MrA-v2-1.5B-pilot. The dataset and the base model
 are public, and checkpoints are written to --output-dir either way.
@@ -65,6 +68,10 @@ def main() -> None:
     ap.add_argument("--output-dir", default=OUTPUT_DIR,
                     help="Checkpoint/output folder (point at a mounted Drive folder in Colab)")
     ap.add_argument("--limit", type=int, default=0, help="Debug: cap training rows (0 = all)")
+    ap.add_argument("--save-steps", type=int, default=250,
+                    help="Checkpoint every N steps (all checkpoints are kept; training spans several Colab sessions)")
+    ap.add_argument("--resume", action="store_true",
+                    help="Resume from the latest checkpoint in --output-dir (sessions 2+)")
     args = ap.parse_args()
 
     ds = load_dataset(DATASET_REPO, split="train")
@@ -104,7 +111,9 @@ def main() -> None:
         lr_scheduler_type="cosine",
         warmup_steps=0.03,  # 3% of total steps (transformers >= 5 removed warmup_ratio)
         logging_steps=10,
-        save_strategy="epoch",
+        save_strategy="steps",
+        save_steps=args.save_steps,
+        save_total_limit=None,
         bf16=True,
         max_length=args.max_seq_len,
         packing=False,
@@ -124,10 +133,14 @@ def main() -> None:
           f"effective_batch={cfg.per_device_train_batch_size * cfg.gradient_accumulation_steps} "
           f"({cfg.per_device_train_batch_size} x {cfg.gradient_accumulation_steps}), "
           f"gradient_checkpointing={cfg.gradient_checkpointing}, "
-          f"optim={cfg.optim}, completion_only_loss={cfg.completion_only_loss}")
+          f"optim={cfg.optim}, completion_only_loss={cfg.completion_only_loss}, "
+          f"save_steps={cfg.save_steps}, resume={args.resume}")
 
     trainer = SFTTrainer(model=model, args=cfg, train_dataset=ds, peft_config=peft_cfg)
-    trainer.train()
+    if args.resume:
+        trainer.train(resume_from_checkpoint=True)
+    else:
+        trainer.train()
     if args.hf_token:
         trainer.push_to_hub()
         tokenizer.push_to_hub(OUTPUT_REPO, token=args.hf_token)
