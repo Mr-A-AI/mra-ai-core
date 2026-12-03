@@ -1,0 +1,20 @@
+# Mr.A AI (V2) — Base model configuration
+# Decided 2026-12-02: CEO policy, Chief Orchestrator (Gemini) spec, Manager execution.
+project: Mr.A AI (V2)
+primary_pilot:
+  model: Qwen/Qwen2.5-1.5B-Instruct
+  method: 4-bit QLoRA
+  purpose: Prove the end-to-end pipeline (Data -> QLoRA SFT -> Eval -> HF Push) on Colab T4.
+target_production:
+  model: Qwen/Qwen2.5-3B-Instruct
+  method: 4-bit QLoRA
+  gate: Pilot loss curve sane + Myanmar responses verified correct.
+training:
+  stages: [SFT, DPO]
+  hardware: Google Colab T4 (16GB VRAM), free tier
+  data: High-density Myanmar/English reasoning (CoT) datasets
+publishing:
+  huggingface_org: MrA-AI
+  dataset_repo: MrA-AI/mra-reasoning-mm-en
+  pilot_model_repo: MrA-AI/MrA-v2-1.5B-pilot
+  visibility: public (open-source, community-first — CEO policy 2026-12-02)
