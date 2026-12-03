@@ -7,13 +7,20 @@ LoRA adapter to MrA-AI/MrA-v2-1.5B-pilot.
 
 Designed for a free Google Colab T4 (16 GB VRAM). See configs/base_model.yaml.
 
-Dataset record format (JSONL / HF dataset with these columns):
-    {"messages": [{"role": "system|user|assistant", "content": "..."}], "lang": "my|en|mixed"}
+Dataset record format (JSONL / HF dataset):
+    {"messages": [{"role": "user", "content": "..."},
+                  {"role": "assistant", "content": "..."}]}
+Each record is converted to prompt/completion form (see to_prompt_completion)
+so the loss is completion-only, per the approved recipe (plan §2.4):
+gradient checkpointing on, paged AdamW, completion-only loss.
 
 Usage (Colab):
     !pip install -q trl peft bitsandbytes accelerate datasets transformers
-    !python scripts/train_sft_qlora.py --hf-token $HF_TOKEN
-The HF token needs write access to the MrA-AI org repos. Never hard-code it.
+    !python scripts/train_sft_qlora.py --output-dir <drive-outputs-folder>
+The HF write token (--hf-token) is optional: it is only used to push the
+finished adapter to MrA-AI/MrA-v2-1.5B-pilot. The dataset and the base model
+are public, and checkpoints are written to --output-dir either way.
+Never hard-code a token.
 """
 
 import argparse
@@ -30,18 +37,41 @@ OUTPUT_REPO = "MrA-AI/MrA-v2-1.5B-pilot"
 OUTPUT_DIR = "out/mra-v2-1.5b-pilot-sft"
 
 
+def to_prompt_completion(example):
+    """Split a {"messages": [...]} record into prompt/completion columns.
+
+    Plan §2.4 requires completion-only loss (loss on the response only).
+    TRL's assistant_only_loss cannot provide it here: it needs
+    {% generation %} markers in the chat template, and Qwen2.5's stock
+    template has none. In prompt/completion form TRL instead builds a
+    completion_mask during tokenization, and SFTConfig
+    (completion_only_loss=True) folds that mask into the labels
+    (prompt tokens -> -100), so only response tokens contribute to the loss.
+    """
+    messages = example["messages"]
+    return {"prompt": messages[:-1], "completion": messages[-1:]}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hf-token", required=True, help="HF write token for the MrA-AI org")
+    ap.add_argument("--hf-token", default=None,
+                    help="HF write token for the MrA-AI org (optional: only used to push the adapter to the Hub)")
     ap.add_argument("--epochs", type=float, default=3.0)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--max-seq-len", type=int, default=2048)
+    ap.add_argument("--per-device-bs", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=8,
+                    help="Effective batch = per-device-bs x grad-accum (approved recipe: 4 x 8 = 32)")
+    ap.add_argument("--output-dir", default=OUTPUT_DIR,
+                    help="Checkpoint/output folder (point at a mounted Drive folder in Colab)")
     ap.add_argument("--limit", type=int, default=0, help="Debug: cap training rows (0 = all)")
     args = ap.parse_args()
 
     ds = load_dataset(DATASET_REPO, split="train")
     if args.limit:
         ds = ds.select(range(min(args.limit, len(ds))))
+    ds = ds.map(to_prompt_completion, remove_columns=ds.column_names,
+                desc="Splitting messages into prompt/completion")
     print(f"Dataset rows: {len(ds)}")
 
     bnb = BitsAndBytesConfig(
@@ -66,29 +96,45 @@ def main() -> None:
     )
 
     cfg = SFTConfig(
-        output_dir=OUTPUT_DIR,
+        output_dir=args.output_dir,
         num_train_epochs=args.epochs,
-        per_device_train_batch_size=4,
-        gradient_accumulation_steps=4,
+        per_device_train_batch_size=args.per_device_bs,
+        gradient_accumulation_steps=args.grad_accum,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.03,
+        warmup_steps=0.03,  # 3% of total steps (transformers >= 5 removed warmup_ratio)
         logging_steps=10,
         save_strategy="epoch",
         bf16=True,
         max_length=args.max_seq_len,
         packing=False,
+        gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        optim="paged_adamw_32bit",
+        completion_only_loss=True,
         report_to=[],
-        push_to_hub=True,
+        push_to_hub=bool(args.hf_token),
         hub_model_id=OUTPUT_REPO,
         hub_token=args.hf_token,
     )
 
+    print("Effective config (plan §2.4): "
+          f"epochs={cfg.num_train_epochs}, lr={cfg.learning_rate}, "
+          f"max_length={cfg.max_length}, "
+          f"effective_batch={cfg.per_device_train_batch_size * cfg.gradient_accumulation_steps} "
+          f"({cfg.per_device_train_batch_size} x {cfg.gradient_accumulation_steps}), "
+          f"gradient_checkpointing={cfg.gradient_checkpointing}, "
+          f"optim={cfg.optim}, completion_only_loss={cfg.completion_only_loss}")
+
     trainer = SFTTrainer(model=model, args=cfg, train_dataset=ds, peft_config=peft_cfg)
     trainer.train()
-    trainer.push_to_hub()
-    tokenizer.push_to_hub(OUTPUT_REPO, token=args.hf_token)
-    print(f"Done. Adapter pushed to https://huggingface.co/{OUTPUT_REPO}")
+    if args.hf_token:
+        trainer.push_to_hub()
+        tokenizer.push_to_hub(OUTPUT_REPO, token=args.hf_token)
+        print(f"Done. Adapter pushed to https://huggingface.co/{OUTPUT_REPO}")
+    else:
+        print(f"Done. No --hf-token given, Hub push skipped; "
+              f"adapter checkpoints are saved in {args.output_dir}")
 
 
 if __name__ == "__main__":
