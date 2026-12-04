@@ -84,7 +84,7 @@ def main() -> None:
     bnb = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
+        bnb_4bit_compute_dtype=torch.float16,  # fp16, not bf16: the T4 is compute capability 7.5 and TRL 1.19's chunked-logprob kernel requires CC>=8.0 for bf16 GEMM; fp16 is the supported T4 path
         bnb_4bit_use_double_quant=True,
     )
     model = AutoModelForCausalLM.from_pretrained(
@@ -114,7 +114,8 @@ def main() -> None:
         save_strategy="steps",
         save_steps=args.save_steps,
         save_total_limit=None,
-        bf16=True,
+        bf16=False,
+        fp16=True,  # T4 (CC 7.5): see the compute-dtype note above
         max_length=args.max_seq_len,
         packing=False,
         gradient_checkpointing=True,
