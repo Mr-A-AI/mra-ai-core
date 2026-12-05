@@ -34,6 +34,19 @@ from peft import LoraConfig
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from trl import SFTConfig, SFTTrainer
 
+# --- T4 patch (PROVEN in the live run; do not remove) -----------------------
+# TRL 1.19.0's chunked-logprob kernel has a bf16->fp32 addmm path that needs
+# CUDA compute capability >= 8.0; the Tesla T4 is CC 7.5. Setting
+# _MM_OUT_DTYPE = False switches the kernel to its own fp32 fallback — the
+# loss math is unchanged. This is what lets the recipe keep bf16 compute on
+# the T4. (The fp16-compute variant crashed at the first optimizer step:
+# GradScaler "_amp_foreach_non_finite_check_and_unscale_cuda not implemented
+# for BFloat16".) Guarded to pre-8.0 GPUs; newer GPUs keep the stock kernel.
+import trl.kernels.chunked_logprob
+
+if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8:
+    trl.kernels.chunked_logprob._MM_OUT_DTYPE = False
+
 BASE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 DATASET_REPO = "MrA-AI/mra-reasoning-mm-en"
 OUTPUT_REPO = "MrA-AI/MrA-v2-1.5B-pilot"
@@ -84,7 +97,7 @@ def main() -> None:
     bnb = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.float16,  # fp16, not bf16: the T4 is compute capability 7.5 and TRL 1.19's chunked-logprob kernel requires CC>=8.0 for bf16 GEMM; fp16 is the supported T4 path
+        bnb_4bit_compute_dtype=torch.bfloat16,  # bf16 compute (proven live recipe); the T4/CC 7.5 kernel issue is fixed by the chunked-logprob patch at the top of this file — do NOT "fix" it with fp16 (crashed at the first optimizer step)
         bnb_4bit_use_double_quant=True,
     )
     model = AutoModelForCausalLM.from_pretrained(
@@ -114,8 +127,8 @@ def main() -> None:
         save_strategy="steps",
         save_steps=args.save_steps,
         save_total_limit=None,
-        bf16=False,
-        fp16=True,  # T4 (CC 7.5): see the compute-dtype note above
+        bf16=True,
+        fp16=False,
         max_length=args.max_seq_len,
         packing=False,
         gradient_checkpointing=True,
